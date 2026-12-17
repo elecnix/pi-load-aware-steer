@@ -1,12 +1,12 @@
 # pi-load-aware-steer
 
-A pi extension that puts machine load, memory usage, swap usage and disk I/O pressure into the conversation when any one of them changes band.
+A pi extension that puts machine load, memory usage, swap usage, free disk space and disk I/O pressure into the conversation when any of the first four changes band.
 
-The extension samples four numbers at two turn boundaries and nowhere else: when a user prompt starts an agent run (`before_agent_start`) and when a turn that ran tools ends (`turn_end`). The watched values are the 1-minute load average, the share of installed RAM in use, the share of swap in use, and the share of wall time the kernel records as stalled on disk I/O. When any value crosses a configured threshold, or falls back below it, the extension injects one message into the conversation with the current figures. At most one message is sent every five minutes by default, so a machine that crosses a boundary and comes back inside that window sends nothing, and one that moves twice sends a single message naming the net change. Each message reports the 1, 5, and 15-minute load averages, the number of logical CPUs, memory used out of total, swap used out of total, and the I/O stall shares.
+The extension samples at two turn boundaries and nowhere else: when a user prompt starts an agent run (`before_agent_start`) and when a turn that ran tools ends (`turn_end`). The watched values are the 1-minute load average, the share of installed RAM in use, the share of swap in use, the share of wall time the kernel records as stalled on disk I/O, and the free space on the filesystem that holds `/`. When any of the first four crosses a configured threshold, or falls back below it, the extension injects one message into the conversation with the current figures. At most one message is sent every five minutes by default, so a machine that crosses a boundary and comes back inside that window sends nothing, and one that moves twice sends a single message naming the net change. Each message reports the 1, 5, and 15-minute load averages, the number of logical CPUs, memory used out of total, swap used out of total, the I/O stall shares, and the disk free and total space with its free percentage.
 
 The measures are chosen to show pressure rather than activity. Memory follows the kernel's own accounting of memory in use, not a naive total-minus-free. Disk I/O pressure is the kernel's PSI stall accounting (`/proc/pressure/io`), the share of wall time tasks spent waiting on I/O, rather than a throughput, `%util` or `iowait` figure that can move without anything waiting.
 
-All four signals are sampled together, and a sample that crosses several thresholds produces one combined message, not one message per signal. A signal that did not cross appears in that message with its current band.
+All four banded signals are sampled together, and a sample that crosses several thresholds produces one combined message, not one message per signal. A signal that did not cross appears in that message with its current band. Disk free space is sampled with them and appears in every combined message as a measurement line without a band or threshold; it never sends a message on its own.
 
 Samples arrive one or two seconds apart, because a turn that ran tools ends about that often. On macOS that is too short a window to measure a disk busy share over: one burst of writes over one second reads as near saturation and the next second reads as idle, which is how a single report becomes twelve in three minutes. So the macOS figure averages over at least ten seconds, the same window Linux's `avg10` covers, and carries its last figure forward while the next window fills.
 
@@ -33,6 +33,7 @@ Load average: 18.21 (1 min), 22.46 (5 min), 42.82 (15 min) on 16 logical CPUs. B
 Memory: 21.1 GiB of 31.3 GiB in use (68%), band normal.
 Swap: 13.9 GiB of 16.0 GiB in use (87%). Band normal -> high.
 I/O pressure: 10.2% of wall time with at least one task stalled on I/O, 1.3% of wall time with every task stalled on I/O, band normal.
+Disk free: 123.4 GiB of 460.0 GiB (27% free)
 ```
 
 On macOS the same message carries the busy-time figure instead, because that is what the machine can measure:
@@ -41,7 +42,7 @@ On macOS the same message carries the busy-time figure instead, because that is 
 Disk busy: 10.2% of wall time with a disk handling a request, band normal.
 ```
 
-A footer status line shows the current figures continuously between crossings, for example `load 2.14/10 · mem 61% · swap 13% · io 5%`.
+A footer status line shows the current figures continuously between crossings, for example `load 2.14/10 · mem 61% · swap 13% · io 5% · disk 27% free`.
 
 ## Install
 
@@ -92,7 +93,8 @@ With `enabled: false` the extension still samples at the boundaries and still up
 - Swap follows the platform too: `/proc/meminfo` on Linux and `sysctl vm.swapusage` on macOS. A machine with no swap reports `none configured` rather than a percentage of nothing, and a source that cannot be read reports unavailable rather than zero.
 - Swap usage is a fill level, not a rate. It does not fall on its own, so a machine that filled its swap once holds the band while the pages stay there, whether or not it is paging now. The I/O pressure line is the moving figure beside it; swap says how much backing store is committed.
 - I/O is measured differently on each platform, and the message says which. Linux reads PSI, which is the share of wall time a task spent stalled. macOS has no PSI, so there the figure is IOKit's own per-disk busy time, differenced across at least ten seconds of samples and reported as `Disk busy`, the share of wall time a disk had a request outstanding. The two are not interchangeable: a queueing disk is busy well before anything waits on it. Neither platform ever substitutes throughput, `%util` or `iowait`, because a number for a different question reads as an answer. A Linux kernel built without PSI, or an unreadable `/proc/pressure/io`, is a fault and is reported; a platform that publishes nothing at all is not.
-- The footer status line stays muted, and takes the warning colour only when load is above one runnable thread per CPU or swap is past its threshold. It never uses the error colour. Memory never colours it, because a warm page cache is how a working machine looks.
+- The footer status line stays muted, and takes the warning colour only when load is above one runnable thread per CPU or swap is past its threshold. It never uses the error colour. Memory never colours it, because a warm page cache is how a working machine looks. Disk free space never colours it either, because it has no threshold.
+- Free disk space is the filesystem that holds `/`, read with `fs.statfsSync`. The free figure counts blocks available to an unprivileged process (`bavail`), so it matches what `df` reports as available rather than including root-reserved blocks. It is a measurement line with no threshold, band or config setting, so it never triggers a message on its own. An unreadable filesystem omits the line and shows `—` in the footer.
 - A diagnostic reaches a person through the pi UI when one is attached, and through stderr only in a headless run. Writing to the console while pi owns the terminal paints the text over the rendered frame, where it smears the interface and scrolls away, so the extension does not do it.
 - Load average counts runnable and uninterruptible threads, so heavy disk I/O raises it even when the CPUs are idle.
 - A value that stays on the far side of a boundary is reported once per interval, not once per crossing, and a value that returns to the band last reported sends nothing at all. Raise `minReportIntervalSeconds` for fewer messages, or lower it to 0 to see every crossing.
@@ -106,7 +108,7 @@ npm run check   # tsc --noEmit
 npm test        # node --test
 ```
 
-The suite covers the band arithmetic, the load, memory, swap and I/O readers, and the extension factory. Factory tests inject their samplers through an optional second parameter on the default export and call the `before_agent_start` and `turn_end` handlers the way pi does, so they do not depend on what the host machine is doing while the tests run.
+The suite covers the band arithmetic, the load, memory, swap, I/O and disk readers, and the extension factory. Factory tests inject their samplers through an optional second parameter on the default export and call the `before_agent_start` and `turn_end` handlers the way pi does, so they do not depend on what the host machine is doing while the tests run.
 
 `src/signals.ts` holds the band machine and imports nothing from pi. It takes a value, a threshold, and the current band, and returns the next band. Every signal shares it: load passes a raw average, memory and swap pass fractions, and I/O pressure passes the `some avg10` share.
 

@@ -3,11 +3,13 @@
  *
  * Watches four signals on this machine — 1-minute load average, physical
  * memory in use, swap in use, and the share of wall time stalled on disk I/O —
- * and puts a number in the conversation when one of them changes band.
+ * and puts a number in the conversation when one of them changes band. Each
+ * message also reports free space on the filesystem holding `/`, as a
+ * measurement without a band or threshold of its own.
  *
  * It reports. It does not steer. There is no system-prompt nudge, no tool
  * block, no command deferral, and no registered command. The only thing this
- * extension ever does is sample four numbers, keep a status line current, and
+ * extension ever does is sample those numbers, keep a status line current, and
  * append a factual message to the conversation when a band changes.
  *
  * Sampling happens at two turn boundaries and nowhere else: when a user
@@ -42,6 +44,7 @@ import { readLoad, type LoadSample } from "./src/load.ts";
 import { readMemory, type MemorySample } from "./src/memory.ts";
 import { readSwap, type SwapSample } from "./src/swap.ts";
 import { readIoPressure, type IoPressureSample } from "./src/io.ts";
+import { readDisk, type DiskSample } from "./src/disk.ts";
 import { formatBytes } from "./src/format.ts";
 import { nextBand, type Band } from "./src/signals.ts";
 import { loadConfig, cpuCount, type SteerConfig } from "./src/config.ts";
@@ -63,6 +66,7 @@ type State = {
 	memory: MemorySample | null;
 	swap: SwapSample | null;
 	io: IoPressureSample | null;
+	disk: DiskSample | null;
 	loadBand: Band;
 	memoryBand: Band;
 	swapBand: Band;
@@ -80,6 +84,7 @@ type State = {
 	memoryUnavailableNotified: boolean;
 	swapUnavailableNotified: boolean;
 	ioUnavailableNotified: boolean;
+	diskUnavailableNotified: boolean;
 	configWarned: boolean;
 };
 
@@ -90,6 +95,7 @@ function makeState(): State {
 		memory: null,
 		swap: null,
 		io: null,
+		disk: null,
 		loadBand: "normal",
 		memoryBand: "normal",
 		swapBand: "normal",
@@ -102,6 +108,7 @@ function makeState(): State {
 		memoryUnavailableNotified: false,
 		swapUnavailableNotified: false,
 		ioUnavailableNotified: false,
+		diskUnavailableNotified: false,
 		configWarned: false,
 	};
 }
@@ -207,6 +214,15 @@ function formatCombinedReport(state: State): string {
 	if (state.io?.available) {
 		lines.push(ioSentence(state.io) + bandClause(changed("io"), state.ioBand));
 	}
+	// Free disk space carries no threshold or band, so it always appears as a
+	// measurement line and never triggers a message on its own.
+	if (state.disk?.available) {
+		const disk = state.disk;
+		lines.push(
+			`Disk free: ${formatBytes(disk.freeBytes)} of ${formatBytes(disk.totalBytes)} ` +
+				`(${(disk.freeFraction * 100).toFixed(0)}% free)`,
+		);
+	}
 
 	return lines.join("\n");
 }
@@ -244,7 +260,8 @@ function updateStatus(ctx: ExtensionContext, state: State): void {
 		: state.io?.source === "iokit-device-busy"
 			? "…"
 			: "—";
-	const label = `load ${load}/${state.cpus} · mem ${memory} · swap ${swap} · io ${io}`;
+	const disk = state.disk?.available ? `${(state.disk.freeFraction * 100).toFixed(0)}% free` : "—";
+	const label = `load ${load}/${state.cpus} · mem ${memory} · swap ${swap} · io ${io} · disk ${disk}`;
 
 	// The footer is a status line, not an alarm: it stays muted and only takes a
 	// colour when load is above one runnable thread per CPU, or swap is past its
@@ -273,6 +290,7 @@ export type SteerDeps = {
 		previous: IoPressureSample | null;
 		elapsedMs: number;
 	}) => Promise<IoPressureSample>;
+	readDiskImpl?: () => Promise<DiskSample>;
 	loadConfigImpl?: typeof loadConfig;
 	cpuCountImpl?: () => number;
 	/** Injected for tests. Defaults to Date.now. */
@@ -287,6 +305,7 @@ function resolveDeps(deps: SteerDeps): ResolvedDeps {
 		readMemoryImpl: deps.readMemoryImpl ?? readMemory,
 		readSwapImpl: deps.readSwapImpl ?? readSwap,
 		readIoPressureImpl: deps.readIoPressureImpl ?? readIoPressure,
+		readDiskImpl: deps.readDiskImpl ?? readDisk,
 		loadConfigImpl: deps.loadConfigImpl ?? loadConfig,
 		cpuCountImpl: deps.cpuCountImpl ?? cpuCount,
 		nowImpl: deps.nowImpl ?? Date.now,
@@ -316,16 +335,18 @@ async function sampleAndReport(
 	const elapsedMs = state.lastSampleAt === null ? 0 : now - state.lastSampleAt;
 	state.lastSampleAt = now;
 
-	const [load, memory, swap, io] = await Promise.all([
+	const [load, memory, swap, io, disk] = await Promise.all([
 		deps.readLoadImpl(),
 		deps.readMemoryImpl(),
 		deps.readSwapImpl(),
 		deps.readIoPressureImpl({ previous: state.io, elapsedMs }),
+		deps.readDiskImpl(),
 	]);
 	state.load = load;
 	state.memory = memory;
 	state.swap = swap;
 	state.io = io;
+	state.disk = disk;
 
 	// An unavailable sensor is surfaced where the user can see it, once, and
 	// its band holds until the sensor returns. A machine with no swap is not
@@ -348,6 +369,10 @@ async function sampleAndReport(
 	if (!io.available && io.source === "unavailable" && !state.ioUnavailableNotified) {
 		state.ioUnavailableNotified = true;
 		diagnose(ctx, `I/O pressure unavailable (${io.detail}).`);
+	}
+	if (!disk.available && !state.diskUnavailableNotified) {
+		state.diskUnavailableNotified = true;
+		diagnose(ctx, `disk space unavailable (${disk.detail}).`);
 	}
 
 	updateStatus(ctx, state);
@@ -463,6 +488,7 @@ export default function loadAwareSteer(pi: ExtensionAPI, deps: SteerDeps = {}): 
 		state.memoryUnavailableNotified = false;
 		state.swapUnavailableNotified = false;
 		state.ioUnavailableNotified = false;
+		state.diskUnavailableNotified = false;
 		// A rate is measured between two samples of one session. The I/O figure
 		// differences a cumulative counter, so carrying either the counter or the
 		// clock across a session boundary would divide a short interval of work by
@@ -497,6 +523,7 @@ export default function loadAwareSteer(pi: ExtensionAPI, deps: SteerDeps = {}): 
 		state.reported = currentBands(state);
 		state.lastReportAt = null;
 		state.io = null;
+		state.disk = null;
 		state.lastSampleAt = null;
 	});
 }
