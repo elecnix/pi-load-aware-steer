@@ -23,6 +23,7 @@ import type { LoadSample } from "../src/load.ts";
 import type { MemorySample } from "../src/memory.ts";
 import type { SwapSample } from "../src/swap.ts";
 import type { IoMeasure, IoPressureSample } from "../src/io.ts";
+import type { DiskSample } from "../src/disk.ts";
 import type { SteerConfig } from "../src/config.ts";
 
 const GIB = 1024 ** 3;
@@ -114,6 +115,27 @@ function busyIoSample(share: number): IoPressureSample {
 	};
 }
 
+function diskSample(freeBytes: number, totalBytes: number): DiskSample {
+	return {
+		available: true,
+		totalBytes,
+		freeBytes,
+		freeFraction: totalBytes > 0 ? freeBytes / totalBytes : 0,
+		source: "statfs",
+	};
+}
+
+function unavailableDisk(): DiskSample {
+	return {
+		available: false,
+		totalBytes: 0,
+		freeBytes: 0,
+		freeFraction: 0,
+		source: "unavailable",
+		detail: "test: no sensor",
+	};
+}
+
 function testConfig(overrides: Partial<SteerConfig> = {}): SteerConfig {
 	return {
 		loadThreshold: 4,
@@ -159,6 +181,9 @@ function makeHarness(config: SteerConfig) {
 		ioUnsupported: false,
 		ioWarming: false,
 		ioMeasure: "stall" as IoMeasure,
+		diskFree: 123.4 * GIB,
+		diskTotal: 460 * GIB,
+		diskAvailable: true,
 		hasUI: true,
 		now: 1_000_000,
 	};
@@ -167,6 +192,7 @@ function makeHarness(config: SteerConfig) {
 		memory: 0,
 		swap: 0,
 		io: 0,
+		disk: 0,
 		ioArgs: [] as Array<{ previous: IoPressureSample | null; elapsedMs: number }>,
 	};
 
@@ -191,6 +217,10 @@ function makeHarness(config: SteerConfig) {
 			if (box.ioWarming) return warmingBusyIo();
 			if (!box.ioAvailable) return unavailableIo();
 			return box.ioMeasure === "device-busy" ? busyIoSample(box.io) : ioSample(box.io);
+		},
+		readDiskImpl: async () => {
+			calls.disk++;
+			return box.diskAvailable ? diskSample(box.diskFree, box.diskTotal) : unavailableDisk();
 		},
 		loadConfigImpl: async () => config,
 		cpuCountImpl: () => 10,
@@ -313,7 +343,7 @@ test("session start samples nothing and reports nothing", async () => {
 	h.box.io = 0.99;
 	await h.start();
 
-	assert.equal(h.calls.load + h.calls.memory + h.calls.swap + h.calls.io, 0, "a session that never prompts is never sampled");
+	assert.equal(h.calls.load + h.calls.memory + h.calls.swap + h.calls.io + h.calls.disk, 0, "a session that never prompts is never sampled");
 	assert.equal(h.sent.length, 0);
 	await h.stop();
 });
@@ -542,6 +572,7 @@ test("a message never tells the agent what to do", async () => {
 	}
 
 	assert.ok(texts.length >= 4, `expected several messages, got ${texts.length}`);
+	assert.ok(texts.every((text) => /^Disk free: .*% free\)$/m.test(text)), "every message carries the disk line");
 	for (const text of texts) {
 		const offending = text.match(DIRECTIVE_PATTERN);
 		assert.equal(offending, null, `message addresses the agent with "${offending?.[0]}":\n${text}`);
@@ -733,6 +764,7 @@ test("a diagnostic with a UI attached never writes to the console", async () => 
 		h.box.swapAvailable = false;
 		h.box.ioAvailable = false;
 		h.box.ioUnsupported = false;
+		h.box.diskAvailable = false;
 		await h.prompt();
 
 		assert.ok(h.notifications.length >= 2, "the reader is told through the UI");
@@ -823,7 +855,49 @@ test("the status line shows the latest sample", async () => {
 
 	const last = h.statuses.at(-1);
 	assert.equal(last?.key, "load-aware-steer");
-	assert.equal(last?.value, "load 2.50/10 · mem 50% · swap 30% · io 5%");
+	assert.equal(last?.value, "load 2.50/10 · mem 50% · swap 30% · io 5% · disk 27% free");
+	await h.stop();
+});
+
+test("every combined report carries the free disk line, with or without a crossing", async () => {
+	const h = makeHarness(testConfig());
+	await h.start();
+
+	// Disk did not change and has no band; the crossing is load's alone.
+	h.box.load1 = 5;
+	const crossed = (await h.prompt())?.message?.content ?? "";
+	assert.match(crossed, /^Disk free: 123\.4 GiB of 460\.0 GiB \(27% free\)$/m, "the disk line reports invented figures");
+
+	h.box.load1 = 0.5;
+	const recovered = (await h.prompt())?.message?.content ?? "";
+	assert.match(recovered, /^Disk free: 123\.4 GiB of 460\.0 GiB \(27% free\)$/m, "a downward crossing reports it too");
+	await h.stop();
+});
+
+test("disk free space never triggers a message on its own", async () => {
+	const h = makeHarness(testConfig());
+	await h.start();
+	await h.prompt();
+	assert.equal((await h.prompt())?.message, undefined);
+
+	// A large change in free space still crosses no band, because it has none.
+	h.box.diskFree = 1 * GIB;
+	assert.equal((await h.prompt())?.message, undefined, "disk has no threshold or band");
+	await h.stop();
+});
+
+test("an unavailable disk reading omits the disk line and shows a dash in the footer", async () => {
+	const h = makeHarness(testConfig());
+	await h.start();
+
+	h.box.diskAvailable = false;
+	h.box.load1 = 5; // enough to carry a message
+	const text = (await h.prompt())?.message?.content ?? "";
+
+	assert.match(text, /Load average:.*Band normal -> elevated\./);
+	assert.doesNotMatch(text, /Disk free/, "a reading that failed has no line");
+	assert.match(String(h.statuses.at(-1)?.value), /disk —/, "the footer shows the gap rather than inventing a figure");
+	assert.equal(h.notifications.filter((message) => /disk space unavailable/.test(message)).length, 1);
 	await h.stop();
 });
 

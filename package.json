@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Pi extension that reports system load, memory usage, swap usage and disk I/O pressure in the conversation when any of them changes band",
+  "description": "Pi extension that reports system load, memory usage, swap usage, free disk space and disk I/O pressure in the conversation when the banded signals change",
   "keywords": [
     "pi",
     "pi-extension",
@@ -13,6 +13,7 @@
     "swap",
     "psi",
     "io-pressure",
+    "disk-space",
     "monitoring"
   ],
   "repository": {
@@ -21,7 +22,7 @@
   },
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "node --test test/signals.test.ts test/load.test.ts test/memory.test.ts test/swap.test.ts test/io.test.ts test/config.test.ts test/extension.test.ts test/host.test.ts"
+    "test": "node --test test/signals.test.ts test/load.test.ts test/memory.test.ts test/swap.test.ts test/io.test.ts test/disk.test.ts test/config.test.ts test/extension.test.ts test/host.test.ts"
   },
   "pi": {
     "extensions": [
